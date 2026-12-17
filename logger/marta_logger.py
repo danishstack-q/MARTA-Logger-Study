@@ -7,6 +7,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import hashlib
+import io
 import json
 import logging
 from logging.handlers import RotatingFileHandler
@@ -18,6 +19,7 @@ import sys
 import threading
 import time
 from typing import Any
+import zipfile
 
 from google.transit import gtfs_realtime_pb2
 import requests
@@ -61,6 +63,22 @@ class StatsTracker:
             return snaps, fails
 
 
+class SafeRotatingFileHandler(RotatingFileHandler):
+    """RotatingFileHandler that tolerates transient Windows file locks during rollover."""
+
+    def doRollover(self) -> None:
+        for attempt in range(3):
+            try:
+                super().doRollover()
+                return
+            except PermissionError:
+                if attempt < 2:
+                    time.sleep(0.05)
+                else:
+                    # Keep writing to current stream if another process briefly locks the log
+                    if self.stream is None:
+                        self.stream = self._open()
+                    return
 def load_config(config_path: Path) -> tuple[dict[str, Any], Path]:
     """Load JSON configuration and return (config_dict, project_root_path)."""
     with config_path.open("r", encoding="utf-8") as f:
@@ -92,7 +110,7 @@ def setup_logging(log_file: Path, max_bytes: int, backup_count: int) -> logging.
     )
     formatter.converter = time.gmtime
 
-    file_handler = RotatingFileHandler(
+    file_handler = SafeRotatingFileHandler(
         filename=str(log_file),
         maxBytes=max_bytes,
         backupCount=backup_count,
@@ -118,7 +136,14 @@ def atomic_write_bytes(dest_path: Path, data: bytes) -> None:
             f.write(data)
             f.flush()
             os.fsync(f.fileno())
-        os.replace(tmp_path, dest_path)
+        for attempt in range(3):
+            try:
+                os.replace(tmp_path, dest_path)
+                break
+            except PermissionError:
+                if attempt == 2:
+                    raise
+                time.sleep(0.1)
     except Exception:
         if tmp_path.exists():
             try:
@@ -331,6 +356,11 @@ def download_static_gtfs(
             stats.record_failure()
         return
 
+    if not zipfile.is_zipfile(io.BytesIO(raw_bytes)):
+        logger.error("FAILURE [static_gtfs] downloaded response is not a valid zip archive; skipping save")
+        stats.record_failure()
+        return
+
     new_sha = hashlib.sha256(raw_bytes).hexdigest()
     existing_zips = sorted(static_dir.glob("gtfs_static_*.zip"))
     if existing_zips:
@@ -406,15 +436,19 @@ def run_logger(config_path: Path, max_polls: int | None = None) -> int:
     )
 
     # Initial static GTFS fetch at startup
-    download_static_gtfs(
-        static_cfg=static_cfg,
-        project_root=project_root,
-        timeout_sec=timeout_sec,
-        backoffs=backoffs,
-        stats=stats,
-        logger=logger,
-        stop_event=stop_event,
-    )
+    try:
+        download_static_gtfs(
+            static_cfg=static_cfg,
+            project_root=project_root,
+            timeout_sec=timeout_sec,
+            backoffs=backoffs,
+            stats=stats,
+            logger=logger,
+            stop_event=stop_event,
+        )
+    except Exception as exc:
+        logger.error("FAILURE unexpected startup static GTFS error: %s", exc)
+        stats.record_failure()
     last_static_mono = time.monotonic()
     last_heartbeat_mono = time.monotonic()
     last_disk_warn_mono: float | None = None
@@ -470,9 +504,14 @@ def run_logger(config_path: Path, max_polls: int | None = None) -> int:
             poll_count += 1
 
             # Check free disk space
-            free_gb = get_free_disk_gb(project_root)
+            free_gb: float | None = None
+            try:
+                free_gb = get_free_disk_gb(project_root)
+            except Exception as exc:
+                logger.warning("Failed to check free disk space: %s", exc)
+
             now_mono = time.monotonic()
-            if free_gb < low_disk_gb:
+            if free_gb is not None and free_gb < low_disk_gb:
                 if last_disk_warn_mono is None or (now_mono - last_disk_warn_mono) >= 300:
                     logger.warning(
                         "LOW DISK SPACE: %.2f GB free (below %.2f GB threshold)",
@@ -486,12 +525,13 @@ def run_logger(config_path: Path, max_polls: int | None = None) -> int:
                 snaps, fails = stats.snapshot_and_reset()
                 total_snaps = sum(snaps.values())
                 breakdown = ", ".join(f"{k}={v}" for k, v in sorted(snaps.items()))
+                free_str = f"{free_gb:.2f}" if free_gb is not None else "unknown"
                 logger.info(
-                    "HEARTBEAT | snapshots_last_hour=%d (%s) | failures_last_hour=%d | free_disk_gb=%.2f",
+                    "HEARTBEAT | snapshots_last_hour=%d (%s) | failures_last_hour=%d | free_disk_gb=%s",
                     total_snaps,
                     breakdown or "none",
                     fails,
-                    free_gb,
+                    free_str,
                 )
                 last_heartbeat_mono = now_mono
 
