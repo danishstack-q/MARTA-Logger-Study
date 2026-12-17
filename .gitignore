@@ -1,0 +1,12 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# Collected runtime data and logs
+data/
+logs/
+*.pb
+*.zip
+*.tmp

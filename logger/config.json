@@ -1,0 +1,29 @@
+{
+  "feeds": {
+    "vehicle_positions": {
+      "url": "https://gtfs-rt.itsmarta.com/TMGTFSRealTimeWebService/vehicle/vehiclepositions.pb",
+      "prefix": "vp",
+      "output_dir": "data/vehicle_positions"
+    },
+    "trip_updates": {
+      "url": "https://gtfs-rt.itsmarta.com/TMGTFSRealTimeWebService/tripupdate/tripupdates.pb",
+      "prefix": "tu",
+      "output_dir": "data/trip_updates"
+    }
+  },
+  "static_gtfs": {
+    "url": "https://itsmarta.com/google_transit_feed/google_transit.zip",
+    "output_dir": "data/static",
+    "refresh_interval_seconds": 604800
+  },
+  "poll_interval_seconds": 30,
+  "request_timeout_seconds": 10,
+  "retry_backoff_seconds": [5, 15, 30],
+  "stale_feed_threshold_seconds": 300,
+  "heartbeat_interval_seconds": 3600,
+  "low_disk_warning_gb": 5.0,
+  "logs_dir": "logs",
+  "log_file": "logs/logger.log",
+  "log_max_bytes": 5242880,
+  "log_backup_count": 10
+}
