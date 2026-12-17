@@ -82,6 +82,8 @@ def setup_logging(log_file: Path, max_bytes: int, backup_count: int) -> logging.
 
     logger = logging.getLogger("marta_logger")
     logger.setLevel(logging.INFO)
+    for existing_handler in list(logger.handlers):
+        existing_handler.close()
     logger.handlers.clear()
 
     formatter = logging.Formatter(
@@ -426,15 +428,19 @@ def run_logger(config_path: Path, max_polls: int | None = None) -> int:
 
             # Weekly static GTFS refresh
             if (now_mono - last_static_mono) >= static_interval:
-                download_static_gtfs(
-                    static_cfg=static_cfg,
-                    project_root=project_root,
-                    timeout_sec=timeout_sec,
-                    backoffs=backoffs,
-                    stats=stats,
-                    logger=logger,
-                    stop_event=stop_event,
-                )
+                try:
+                    download_static_gtfs(
+                        static_cfg=static_cfg,
+                        project_root=project_root,
+                        timeout_sec=timeout_sec,
+                        backoffs=backoffs,
+                        stats=stats,
+                        logger=logger,
+                        stop_event=stop_event,
+                    )
+                except Exception as exc:
+                    logger.error("FAILURE unexpected static GTFS refresh error: %s", exc)
+                    stats.record_failure()
                 last_static_mono = time.monotonic()
 
             # Poll all configured GTFS-RT feeds concurrently so one retry does not block the other
@@ -503,6 +509,10 @@ def run_logger(config_path: Path, max_polls: int | None = None) -> int:
                 break
 
     logger.info("MARTA GTFS-RT logger stopped cleanly.")
+    for handler in list(logger.handlers):
+        handler.flush()
+        handler.close()
+    logger.handlers.clear()
     return 0
 
 
