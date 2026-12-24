@@ -1,12 +1,35 @@
 # Python
 __pycache__/
 *.py[cod]
+*$py.class
 .venv/
 venv/
+env/
+.pytest_cache/
 
-# Collected runtime data and logs
+# Collected runtime data, archives, locks, and logs
 data/
 logs/
 *.pb
 *.zip
 *.tmp
+*.lock
+*.log
+
+# Local environment and overrides
+.env
+.env.*
+*.local.json
+
+# PyInstaller build outputs
+build/
+dist/
+*.spec
+MARTA_Logger_App.exe
+
+# Editor and OS files
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+desktop.ini

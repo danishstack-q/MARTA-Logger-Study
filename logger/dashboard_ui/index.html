@@ -1,0 +1,397 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta name="color-scheme" content="dark" />
+  <meta name="theme-color" content="#111317" />
+  <title>MARTA Logger Audit &amp; Analytics</title>
+  <link rel="stylesheet" href="/style.css" />
+</head>
+<body>
+  <div class="shell">
+    <!-- Top Header -->
+    <header class="glass-card topbar">
+      <div class="brand">
+        <div class="brand-badge neu-raised" aria-hidden="true">
+          <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/>
+            <path d="m9 12 2 2 4-4"/>
+          </svg>
+        </div>
+        <div>
+          <h1>MARTA Logger Audit &amp; Analytics</h1>
+          <p class="subtitle">Independent live verification of GTFS-Realtime snapshots, feed freshness, fleet state &amp; storage</p>
+        </div>
+      </div>
+
+      <div class="controls">
+        <div class="control-group neu-inset">
+          <label for="windowSelect">Window</label>
+          <select id="windowSelect" aria-label="Analysis window">
+            <option value="30">30 polls</option>
+            <option value="60" selected>60 polls</option>
+            <option value="120">120 polls</option>
+            <option value="180">180 polls</option>
+          </select>
+        </div>
+        <div class="control-group neu-inset">
+          <label for="refreshSelect">Auto</label>
+          <select id="refreshSelect" aria-label="Auto refresh interval">
+            <option value="0">Off</option>
+            <option value="5">5s</option>
+            <option value="10" selected>10s</option>
+            <option value="30">30s</option>
+          </select>
+        </div>
+        <button id="refreshBtn" class="neu-btn primary" type="button">
+          <span class="btn-dot" id="liveDot"></span>
+          <span id="refreshBtnLabel">Verify Now</span>
+        </button>
+      </div>
+    </header>
+
+    <!-- Global Status Ribbon -->
+    <div id="errorBanner" class="glass-card banner-error hidden" role="alert"></div>
+
+    <!-- Navigation Tabs -->
+    <nav class="tab-bar neu-inset" role="tablist" aria-label="Dashboard sections">
+      <button class="tab-btn active" role="tab" aria-selected="true" data-tab="overview">Overview &amp; Audit</button>
+      <button class="tab-btn" role="tab" aria-selected="false" data-tab="integrity">Cadence &amp; Integrity</button>
+      <button class="tab-btn" role="tab" aria-selected="false" data-tab="fleet">Fleet &amp; Routes</button>
+      <button class="tab-btn" role="tab" aria-selected="false" data-tab="explorer">Snapshot Explorer</button>
+      <button class="tab-btn" role="tab" aria-selected="false" data-tab="logs">Logs &amp; Storage</button>
+    </nav>
+
+    <!-- TAB 1: OVERVIEW & AUDIT -->
+    <section id="tab-overview" class="tab-panel active" role="tabpanel">
+      <!-- Trust Verdict -->
+      <div id="verdictCard" class="glass-card verdict-card">
+        <div class="verdict-main">
+          <div id="verdictBadge" class="verdict-orb neu-raised">...</div>
+          <div>
+            <div class="verdict-eyebrow">Live Verification Verdict</div>
+            <h2 id="verdictTitle">Running audit checks…</h2>
+            <p id="verdictSummary" class="muted">Inspecting saved protobuf snapshots, hashes, process table, and logs.</p>
+          </div>
+        </div>
+        <div class="verdict-meta">
+          <div class="meta-pill neu-inset">
+            <span class="meta-label">Last Audit</span>
+            <strong id="lastUpdated">—</strong>
+          </div>
+          <div class="meta-pill neu-inset">
+            <span class="meta-label">Checks Passed</span>
+            <strong id="checksScore">— / 7</strong>
+          </div>
+          <div class="meta-pill neu-inset">
+            <span class="meta-label">Countdown</span>
+            <strong id="nextRefresh">—</strong>
+          </div>
+        </div>
+      </div>
+
+      <!-- KPI Tiles -->
+      <div class="kpi-grid cols-4" id="kpiGrid">
+        <!-- populated by JS -->
+      </div>
+
+      <!-- 7-Point Verification Matrix -->
+      <div class="glass-card section-card">
+        <div class="section-head">
+          <div>
+            <h3>Trust &amp; Verification Matrix</h3>
+            <p class="muted">Hard automated assertions evaluated directly from disk files, protobuf parsing, SHA-256 hashes, Windows processes, and logs</p>
+          </div>
+          <span class="chip neu-inset" id="matrixSummaryChip">—</span>
+        </div>
+        <div class="checks-grid" id="checksGrid"></div>
+      </div>
+
+      <!-- Two-Column Proof Row -->
+      <div class="two-col">
+        <div class="glass-card section-card">
+          <div class="section-head">
+            <div>
+              <h3>Consecutive Snapshot Diff Proof (VP)</h3>
+              <p class="muted">Compares the latest 2 Vehicle Positions files to prove real, changing live data</p>
+            </div>
+            <span id="diffStatusChip" class="chip neu-raised">—</span>
+          </div>
+          <div id="vpDiffBody"></div>
+        </div>
+
+        <div class="glass-card section-card">
+          <div class="section-head">
+            <div>
+              <h3>Process &amp; Persistence Audit</h3>
+              <p class="muted">Live Windows process query &amp; Task Scheduler registration state</p>
+            </div>
+            <span id="procStatusChip" class="chip neu-raised">—</span>
+          </div>
+          <div id="processBody"></div>
+        </div>
+      </div>
+
+      <!-- Overview Charts -->
+      <div class="two-col">
+        <div class="glass-card section-card">
+          <div class="section-head">
+            <div>
+              <h3>Poll Interval Timeline (Target: 30s)</h3>
+              <p class="muted">Actual elapsed seconds between consecutive saved snapshots (VP &amp; TU)</p>
+            </div>
+            <div class="legend">
+              <span class="leg-item"><i class="dot dot-vp"></i>VP</span>
+              <span class="leg-item"><i class="dot dot-tu"></i>TU</span>
+              <span class="leg-item"><i class="dot dot-ref"></i>30s target</span>
+            </div>
+          </div>
+          <div class="chart-well neu-inset" id="overviewIntervalChart"></div>
+        </div>
+
+        <div class="glass-card section-card">
+          <div class="section-head">
+            <div>
+              <h3>Active Entity Counts Per Poll</h3>
+              <p class="muted">Parsed GTFS-RT entity counts from each saved protobuf snapshot</p>
+            </div>
+            <div class="legend">
+              <span class="leg-item"><i class="dot dot-vp"></i>VP buses</span>
+              <span class="leg-item"><i class="dot dot-tu"></i>TU trips</span>
+            </div>
+          </div>
+          <div class="chart-well neu-inset" id="overviewEntityChart"></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB 2: CADENCE & INTEGRITY -->
+    <section id="tab-integrity" class="tab-panel" role="tabpanel">
+      <div class="two-col" id="feedIntegrityCards"></div>
+
+      <div class="two-col">
+        <div class="glass-card section-card">
+          <div class="section-head">
+            <div>
+              <h3>Snapshot File Size Drift</h3>
+              <p class="muted">VP (KB) and TU (KB) raw protobuf payload sizes across recent polls</p>
+            </div>
+            <div class="legend">
+              <span class="leg-item"><i class="dot dot-vp"></i>VP size</span>
+              <span class="leg-item"><i class="dot dot-tu"></i>TU size</span>
+            </div>
+          </div>
+          <div class="chart-well neu-inset" id="sizeDriftChart"></div>
+        </div>
+
+        <div class="glass-card section-card">
+          <div class="section-head">
+            <div>
+              <h3>Feed Latency (Save Time − Header Time)</h3>
+              <p class="muted">Measures lag between MARTA's feed timestamp and local atomic disk write (seconds)</p>
+            </div>
+            <div class="legend">
+              <span class="leg-item"><i class="dot dot-vp"></i>VP lag</span>
+              <span class="leg-item"><i class="dot dot-tu"></i>TU lag</span>
+            </div>
+          </div>
+          <div class="chart-well neu-inset" id="latencyChart"></div>
+        </div>
+      </div>
+
+      <div class="two-col">
+        <div class="glass-card section-card">
+          <div class="section-head">
+            <div>
+              <h3>Interval Distribution Histogram (All Polls)</h3>
+              <p class="muted">Checks jitter and confirms snapshots cluster tightly around 30 seconds</p>
+            </div>
+            <span class="chip neu-inset" id="histSummaryChip">—</span>
+          </div>
+          <div class="chart-well neu-inset" id="intervalHistChart"></div>
+        </div>
+
+        <div class="glass-card section-card">
+          <div class="section-head">
+            <div>
+              <h3>Detected Gaps &amp; Late Polls (&gt; 45s)</h3>
+              <p class="muted">Every gap across all saved files on disk for both feeds</p>
+            </div>
+            <span class="chip neu-inset" id="gapsChip">—</span>
+          </div>
+          <div class="table-wrap neu-inset" id="gapsTableWrap"></div>
+        </div>
+      </div>
+
+      <div class="glass-card section-card">
+        <div class="section-head">
+          <div>
+            <h3>Recent Snapshot Hash &amp; Parse Ledger</h3>
+            <p class="muted">Individual audit rows proving each saved .pb parses cleanly and carries unique SHA-256 content</p>
+          </div>
+          <div class="seg-toggle neu-inset" id="ledgerFeedToggle">
+            <button type="button" class="seg-btn active" data-feed="vehicle_positions">Vehicle Positions</button>
+            <button type="button" class="seg-btn" data-feed="trip_updates">Trip Updates</button>
+          </div>
+        </div>
+        <div class="table-wrap neu-inset" id="ledgerTableWrap"></div>
+      </div>
+    </section>
+
+    <!-- TAB 3: FLEET & ROUTES -->
+    <section id="tab-fleet" class="tab-panel" role="tabpanel">
+      <div class="kpi-grid cols-3" id="fleetKpiGrid"></div>
+
+      <div class="two-col fleet-map-row">
+        <div class="glass-card section-card">
+          <div class="section-head">
+            <div>
+              <h3>Live Bus Footprint (Offline Lat/Lon Plot)</h3>
+              <p class="muted">Plotted directly from latest saved VP snapshot coordinates — hover any bus for details</p>
+            </div>
+            <div class="seg-toggle neu-inset" id="mapColorToggle">
+              <button type="button" class="seg-btn active" data-mode="speed">Speed</button>
+              <button type="button" class="seg-btn" data-mode="delay">Delay</button>
+              <button type="button" class="seg-btn" data-mode="age">GPS Age</button>
+            </div>
+          </div>
+          <div class="map-well neu-inset" id="fleetMapWrap"></div>
+          <div id="mapLegend" class="map-legend"></div>
+        </div>
+
+        <div class="stack-col">
+          <div class="glass-card section-card">
+            <div class="section-head">
+              <div>
+                <h3>Arrival Delay Distribution (Next Stop)</h3>
+                <p class="muted">Trip Updates: arrival.time − scheduled_time for active trips</p>
+              </div>
+              <span class="chip neu-inset" id="delaySummaryChip">—</span>
+            </div>
+            <div id="delayDistWrap"></div>
+          </div>
+
+          <div class="glass-card section-card">
+            <div class="section-head">
+              <div>
+                <h3>Occupancy &amp; GPS Freshness</h3>
+                <p class="muted">Breakdown from latest Vehicle Positions snapshot</p>
+              </div>
+            </div>
+            <div id="occGpsWrap"></div>
+          </div>
+        </div>
+      </div>
+
+      <div class="glass-card section-card">
+        <div class="section-head">
+          <div>
+            <h3>Spatial Bunching Signal (&lt; 400m Straight-Line)</h3>
+            <p class="muted">Pairs of active buses on the same route within 400 m (haversine straight-line screening indicator, not stop-headway proof)</p>
+          </div>
+          <span class="chip neu-inset" id="bunchingChip">—</span>
+        </div>
+        <div class="table-wrap neu-inset" id="bunchingTableWrap"></div>
+      </div>
+
+      <div class="glass-card section-card">
+        <div class="section-head">
+          <div>
+            <h3>Per-Route Live Metrics</h3>
+            <p class="muted">Joined with MARTA static GTFS routes.txt — click column headers to sort</p>
+          </div>
+          <input id="routeSearch" class="neu-input" type="search" placeholder="Filter route # or name…" />
+        </div>
+        <div class="table-wrap neu-inset" id="routesTableWrap"></div>
+      </div>
+    </section>
+
+    <!-- TAB 4: SNAPSHOT EXPLORER -->
+    <section id="tab-explorer" class="tab-panel" role="tabpanel">
+      <div class="explorer-layout">
+        <div class="glass-card section-card explorer-list-card">
+          <div class="section-head">
+            <div>
+              <h3>Saved Snapshots</h3>
+              <p class="muted" id="explorerCountLabel">—</p>
+            </div>
+          </div>
+          <div class="seg-toggle neu-inset full-w" id="explorerFeedToggle">
+            <button type="button" class="seg-btn active" data-feed="vehicle_positions">VP (.pb)</button>
+            <button type="button" class="seg-btn" data-feed="trip_updates">TU (.pb)</button>
+          </div>
+          <div class="snapshot-list neu-inset" id="snapshotList"></div>
+        </div>
+
+        <div class="glass-card section-card explorer-detail-card">
+          <div class="section-head">
+            <div>
+              <h3 id="inspectorTitle">Select a snapshot to inspect</h3>
+              <p class="muted" id="inspectorSubtitle">Parses raw .pb directly from disk and compares against the prior snapshot</p>
+            </div>
+            <span class="chip neu-raised" id="inspectorHashChip">—</span>
+          </div>
+          <div id="inspectorBody">
+            <div class="empty-state">Choose any snapshot from the list to audit its protobuf header, SHA-256 hash, diff vs previous poll, and parsed entities.</div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB 5: LOGS & STORAGE -->
+    <section id="tab-logs" class="tab-panel" role="tabpanel">
+      <div class="two-col">
+        <div class="glass-card section-card">
+          <div class="section-head">
+            <div>
+              <h3>Storage Breakdown &amp; Runway</h3>
+              <p class="muted">Projected daily growth calculated from measured average snapshot sizes × expected daily polls</p>
+            </div>
+            <span class="chip neu-raised" id="runwayChip">—</span>
+          </div>
+          <div id="storageBody"></div>
+        </div>
+
+        <div class="glass-card section-card">
+          <div class="section-head">
+            <div>
+              <h3>Static GTFS Archives</h3>
+              <p class="muted">SHA-256 verified schedule zips downloaded at startup and weekly</p>
+            </div>
+            <span class="chip neu-inset" id="staticCountChip">—</span>
+          </div>
+          <div id="staticBody"></div>
+        </div>
+      </div>
+
+      <div class="glass-card section-card">
+        <div class="section-head">
+          <div>
+            <h3>Logger Rotating Log Viewer</h3>
+            <p class="muted" id="logMetaLabel">—</p>
+          </div>
+          <div class="log-controls">
+            <div class="seg-toggle neu-inset" id="logLevelToggle">
+              <button type="button" class="seg-btn active" data-level="ALL">ALL</button>
+              <button type="button" class="seg-btn" data-level="INFO">INFO</button>
+              <button type="button" class="seg-btn" data-level="WARNING">WARN</button>
+              <button type="button" class="seg-btn" data-level="ERROR">ERROR</button>
+            </div>
+            <input id="logSearch" class="neu-input" type="search" placeholder="Search logs…" />
+          </div>
+        </div>
+        <div class="log-console neu-inset" id="logConsole"></div>
+      </div>
+    </section>
+
+    <footer class="glass-card footer-bar">
+      <span id="footerConfig">—</span>
+      <span>Read-only local dashboard · No external requests · Bound to 127.0.0.1</span>
+    </footer>
+  </div>
+
+  <div id="mapTooltip" class="map-tooltip hidden" role="tooltip"></div>
+  <script src="/app.js"></script>
+</body>
+</html>

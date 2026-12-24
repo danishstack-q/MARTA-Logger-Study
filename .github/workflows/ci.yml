@@ -1,0 +1,64 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        python-version: ["3.11", "3.12"]
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Install core dependencies
+        run: pip install -r logger/requirements.txt
+
+      - name: Syntax check Python sources
+        run: |
+          python -m py_compile \
+            status.py \
+            logger/marta_logger.py \
+            logger/dashboard.py \
+            logger/desktop_app.py \
+            logger/check_status.py \
+            logger/inspect_snapshot.py \
+            scripts/make_icon.py
+
+      - name: Validate config.json and UI assets
+        run: |
+          python - <<'PY'
+          import json
+          import re
+          from pathlib import Path
+
+          cfg = json.loads(Path("logger/config.json").read_text(encoding="utf-8"))
+          assert "feeds" in cfg and "vehicle_positions" in cfg["feeds"] and "trip_updates" in cfg["feeds"]
+          assert cfg["poll_interval_seconds"] >= 10
+
+          ui = Path("logger/dashboard_ui")
+          for name in ("index.html", "style.css", "app.js"):
+              text = (ui / name).read_text(encoding="utf-8")
+              assert text.strip(), f"{name} is empty"
+              # Ensure UI makes no external HTTP(S) asset requests
+              assert not re.search(r'(?:src|href)\s*=\s*["\']https?://', text, re.I), f"External URL in {name}"
+              assert not re.search(r'url\(\s*["\']?https?://', text, re.I), f"External CSS url() in {name}"
+
+          print("Config and offline UI assets OK")
+          PY
+
+      - name: Smoke-check CLI entrypoints
+        run: |
+          python status.py --help > /dev/null
+          python logger/marta_logger.py --help > /dev/null
+          python logger/dashboard.py --help > /dev/null
+          python logger/inspect_snapshot.py --help > /dev/null

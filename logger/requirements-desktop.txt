@@ -1,0 +1,3 @@
+# Optional dependencies for the native desktop wrapper and EXE packaging
+pywebview>=5.0
+pyinstaller>=6.0

@@ -5,7 +5,7 @@ from __future__ import annotations
 import argparse
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 import hashlib
 import io
 import json
@@ -13,6 +13,7 @@ import logging
 from logging.handlers import RotatingFileHandler
 import os
 from pathlib import Path
+import re
 import shutil
 import signal
 import sys
@@ -26,6 +27,7 @@ import requests
 
 
 DEFAULT_CONFIG_PATH = Path(__file__).resolve().parent / "config.json"
+DATE_DIR_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 
 
 @dataclass
@@ -75,15 +77,72 @@ class SafeRotatingFileHandler(RotatingFileHandler):
                 if attempt < 2:
                     time.sleep(0.05)
                 else:
-                    # Keep writing to current stream if another process briefly locks the log
                     if self.stream is None:
                         self.stream = self._open()
                     return
+
+
+class SingleInstanceLock:
+    """Cross-session OS-released single-instance lock so two copies cannot run together.
+
+    Uses a byte-range file lock (msvcrt.locking on Windows, fcntl.flock elsewhere) rather
+    than a per-session Local\\ mutex so Task Scheduler S4U (Session 0) and interactive runs
+    (Session 1) mutually exclude each other. The OS releases the lock automatically on crash.
+    """
+
+    def __init__(self, lock_path: Path) -> None:
+        self.lock_path = lock_path
+        self._lock_fh: io.BufferedRandom | None = None
+
+    def acquire(self) -> bool:
+        self.lock_path.parent.mkdir(parents=True, exist_ok=True)
+        flags = os.O_RDWR | os.O_CREAT
+        try:
+            fd = os.open(str(self.lock_path), flags)
+            fh = os.fdopen(fd, "r+b", buffering=0)
+        except OSError:
+            return False
+
+        try:
+            if sys.platform == "win32":
+                import msvcrt
+
+                fh.seek(0)
+                msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+
+                fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            self._lock_fh = fh
+            return True
+        except OSError:
+            try:
+                fh.close()
+            except OSError:
+                pass
+            return False
+
+    def release(self) -> None:
+        if self._lock_fh is not None:
+            try:
+                if sys.platform == "win32":
+                    import msvcrt
+
+                    self._lock_fh.seek(0)
+                    msvcrt.locking(self._lock_fh.fileno(), msvcrt.LK_UNLCK, 1)
+            except OSError:
+                pass
+            try:
+                self._lock_fh.close()
+            except OSError:
+                pass
+            self._lock_fh = None
+
+
 def load_config(config_path: Path) -> tuple[dict[str, Any], Path]:
     """Load JSON configuration and return (config_dict, project_root_path)."""
     with config_path.open("r", encoding="utf-8") as f:
         cfg = json.load(f)
-    # Project root is parent of logger/ directory when config is inside logger/
     project_root = config_path.resolve().parent.parent
     return cfg, project_root
 
@@ -160,6 +219,201 @@ def sha256_file(path: Path) -> str:
         for chunk in iter(lambda: f.read(1024 * 1024), b""):
             digest.update(chunk)
     return digest.hexdigest()
+
+
+def verify_zip_contains_files(
+    zip_path: Path,
+    expected_files: list[tuple[str, int]],
+    full_crc_check: bool = True,
+) -> tuple[bool, str]:
+    """Verify zip opens cleanly, passes CRC test (if requested), and contains every expected file & size."""
+    try:
+        with zipfile.ZipFile(zip_path, "r") as zf:
+            if full_crc_check:
+                bad_member = zf.testzip()
+                if bad_member is not None:
+                    return False, f"CRC mismatch on member {bad_member}"
+            info_map = {info.filename.replace("\\", "/"): info for info in zf.infolist() if not info.is_dir()}
+            for arcname, expected_size in expected_files:
+                norm = arcname.replace("\\", "/")
+                info = info_map.get(norm)
+                if info is None:
+                    return False, f"Missing file in zip: {norm}"
+                if info.file_size != expected_size:
+                    return False, f"Size mismatch for {norm}: zip={info.file_size} disk={expected_size}"
+            return True, f"{len(expected_files)} files verified"
+    except Exception as exc:
+        return False, str(exc)
+
+
+def archive_day_folder(
+    day_dir: Path,
+    feed_name: str,
+    logger: logging.Logger,
+    stop_event: threading.Event,
+) -> bool:
+    """Zip one finished day folder into YYYY-MM-DD.zip in the same parent, verify, then delete folder."""
+    files = sorted(p for p in day_dir.rglob("*") if p.is_file())
+    if not files:
+        logger.warning("Skipping empty finished-day folder %s/%s", feed_name, day_dir.name)
+        return False
+
+    parent_dir = day_dir.parent
+    dest_zip = parent_dir / f"{day_dir.name}.zip"
+    expected: list[tuple[str, int]] = []
+    source_bytes = 0
+    for fpath in files:
+        arcname = fpath.relative_to(parent_dir).as_posix()
+        fsize = fpath.stat().st_size
+        expected.append((arcname, fsize))
+        source_bytes += fsize
+
+    # If a zip already exists alongside the unzipped folder, check whether it already holds every file cleanly.
+    if dest_zip.exists():
+        ok, detail = verify_zip_contains_files(dest_zip, expected, full_crc_check=True)
+        if ok:
+            logger.info(
+                "Existing archive %s/%s already verified (%s); removing leftover unzipped folder.",
+                feed_name,
+                dest_zip.name,
+                detail,
+            )
+            shutil.rmtree(day_dir)
+            return True
+        logger.warning(
+            "Existing archive %s/%s failed verification (%s); rebuilding from disk + existing members.",
+            feed_name,
+            dest_zip.name,
+            detail,
+        )
+
+    tmp_zip = parent_dir / f".{day_dir.name}.{os.getpid()}.{threading.get_ident()}.zip.tmp"
+    disk_arcnames = {arcname for arcname, _ in expected}
+    preserved_existing = 0
+
+    try:
+        with tmp_zip.open("wb") as raw_fh:
+            with zipfile.ZipFile(raw_fh, mode="w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
+                # Preserve any unique valid entries if rebuilding over an existing partial archive
+                if dest_zip.exists():
+                    try:
+                        with zipfile.ZipFile(dest_zip, "r") as old_zf:
+                            for info in old_zf.infolist():
+                                if info.is_dir():
+                                    continue
+                                norm = info.filename.replace("\\", "/")
+                                if norm not in disk_arcnames:
+                                    zf.writestr(info, old_zf.read(info.filename))
+                                    preserved_existing += 1
+                    except Exception as exc:
+                        logger.warning("Could not read prior entries from %s: %s", dest_zip.name, exc)
+
+                for fpath, (arcname, _) in zip(files, expected):
+                    if stop_event.is_set():
+                        raise InterruptedError("Shutdown requested during daily zip archival")
+                    zf.write(fpath, arcname=arcname)
+            raw_fh.flush()
+            os.fsync(raw_fh.fileno())
+
+        ok, detail = verify_zip_contains_files(tmp_zip, expected, full_crc_check=True)
+        if not ok:
+            logger.error(
+                "FAILURE [archive:%s/%s] temp zip failed verification (%s); keeping unzipped folder.",
+                feed_name,
+                day_dir.name,
+                detail,
+            )
+            if tmp_zip.exists():
+                tmp_zip.unlink()
+            return False
+
+        for attempt in range(3):
+            try:
+                os.replace(tmp_zip, dest_zip)
+                break
+            except PermissionError:
+                if attempt == 2:
+                    raise
+                time.sleep(0.2)
+
+        ok_final, detail_final = verify_zip_contains_files(dest_zip, expected, full_crc_check=False)
+        if not ok_final:
+            logger.error(
+                "FAILURE [archive:%s/%s] final zip failed verification (%s); keeping unzipped folder.",
+                feed_name,
+                day_dir.name,
+                detail_final,
+            )
+            return False
+
+        zip_bytes = dest_zip.stat().st_size
+        shutil.rmtree(day_dir)
+        extra_note = f", preserved {preserved_existing} prior member(s)" if preserved_existing else ""
+        logger.info(
+            "Archived finished day %s/%s -> %s (%d files verified%s, %.2f MiB -> %.2f MiB)",
+            feed_name,
+            day_dir.name,
+            dest_zip.name,
+            len(expected),
+            extra_note,
+            source_bytes / (1024 ** 2),
+            zip_bytes / (1024 ** 2),
+        )
+        return True
+    except InterruptedError:
+        logger.info("Archive of %s/%s interrupted by shutdown; unzipped folder kept intact.", feed_name, day_dir.name)
+        if tmp_zip.exists():
+            try:
+                tmp_zip.unlink()
+            except OSError:
+                pass
+        return False
+    except Exception as exc:
+        logger.error(
+            "FAILURE [archive:%s/%s] unexpected error: %s; keeping unzipped folder.",
+            feed_name,
+            day_dir.name,
+            exc,
+        )
+        if tmp_zip.exists():
+            try:
+                tmp_zip.unlink()
+            except OSError:
+                pass
+        return False
+
+
+def archive_finished_days(
+    feeds_cfg: dict[str, dict[str, Any]],
+    project_root: Path,
+    logger: logging.Logger,
+    stop_event: threading.Event,
+    today_utc: date | None = None,
+) -> int:
+    """Archive every UTC YYYY-MM-DD folder strictly before today_utc across all feeds."""
+    ref_today = today_utc if today_utc is not None else datetime.now(timezone.utc).date()
+    archived_count = 0
+
+    for feed_name, feed_cfg in feeds_cfg.items():
+        if stop_event.is_set():
+            break
+        feed_dir = resolve_path(project_root, feed_cfg["output_dir"])
+        if not feed_dir.exists():
+            continue
+        for entry in sorted(feed_dir.iterdir()):
+            if stop_event.is_set():
+                break
+            if not entry.is_dir() or not DATE_DIR_RE.match(entry.name):
+                continue
+            try:
+                folder_date = datetime.strptime(entry.name, "%Y-%m-%d").date()
+            except ValueError:
+                continue
+            if folder_date >= ref_today:
+                continue
+            if archive_day_folder(entry, feed_name, logger, stop_event):
+                archived_count += 1
+    return archived_count
 
 
 def fetch_with_retries(
@@ -313,7 +567,6 @@ def poll_realtime_feed(
     stamp = now_utc.strftime("%Y%m%dT%H%M%SZ")
     dest_path = base_dir / date_folder / f"{prefix}_{stamp}.pb"
 
-    # Save raw bytes unaltered before parsing header timestamp
     atomic_write_bytes(dest_path, raw_bytes)
     stats.record_snapshot(feed_name)
 
@@ -376,7 +629,6 @@ def download_static_gtfs(
     date_str = datetime.now(timezone.utc).strftime("%Y%m%d")
     dest_path = static_dir / f"gtfs_static_{date_str}.zip"
     if dest_path.exists():
-        # Same UTC day had an earlier version with different hash; keep unique suffix
         ts_suffix = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
         dest_path = static_dir / f"gtfs_static_{ts_suffix}.zip"
 
@@ -395,7 +647,7 @@ def get_free_disk_gb(path: Path) -> float:
     return usage.free / (1024 ** 3)
 
 
-def run_logger(config_path: Path, max_polls: int | None = None) -> int:
+def run_logger(config_path: Path, max_polls: int | None = None, archive_now: bool = False) -> int:
     """Main polling loop."""
     cfg, project_root = load_config(config_path)
 
@@ -406,15 +658,28 @@ def run_logger(config_path: Path, max_polls: int | None = None) -> int:
         backup_count=int(cfg.get("log_backup_count", 10)),
     )
 
+    feeds_cfg: dict[str, dict[str, Any]] = cfg["feeds"]
+
+    if archive_now:
+        stop_event = threading.Event()
+        count = archive_finished_days(feeds_cfg, project_root, logger, stop_event)
+        logger.info("Manual archive pass complete (%d folder(s) archived).", count)
+        return 0
+
+    lock = SingleInstanceLock(log_file.parent / ".logger.lock")
+    if not lock.acquire():
+        logger.info("Another instance of MARTA GTFS-RT logger is already running; exiting cleanly.")
+        return 0
+
     poll_interval = float(cfg.get("poll_interval_seconds", 30))
     timeout_sec = float(cfg.get("request_timeout_seconds", 10))
     backoffs = [float(x) for x in cfg.get("retry_backoff_seconds", [5, 15, 30])]
     stale_threshold = float(cfg.get("stale_feed_threshold_seconds", 300))
     heartbeat_interval = float(cfg.get("heartbeat_interval_seconds", 3600))
-    low_disk_gb = float(cfg.get("low_disk_warning_gb", 5.0))
+    archive_interval = float(cfg.get("archive_interval_seconds", 86400))
+    low_disk_gb = float(cfg.get("low_disk_warning_gb", 20.0))
     static_cfg = cfg["static_gtfs"]
     static_interval = float(static_cfg.get("refresh_interval_seconds", 604800))
-    feeds_cfg: dict[str, dict[str, Any]] = cfg["feeds"]
 
     stop_event = threading.Event()
 
@@ -427,133 +692,166 @@ def run_logger(config_path: Path, max_polls: int | None = None) -> int:
 
     stats = StatsTracker()
     feed_states = {name: FeedState() for name in feeds_cfg}
+    archive_thread: threading.Thread | None = None
 
-    logger.info(
-        "Starting MARTA GTFS-RT logger (project_root=%s, poll_interval=%.0fs, feeds=%s)",
-        project_root,
-        poll_interval,
-        ",".join(feeds_cfg.keys()),
-    )
-
-    # Initial static GTFS fetch at startup
-    try:
-        download_static_gtfs(
-            static_cfg=static_cfg,
-            project_root=project_root,
-            timeout_sec=timeout_sec,
-            backoffs=backoffs,
-            stats=stats,
-            logger=logger,
-            stop_event=stop_event,
+    def _maybe_start_archive_thread() -> None:
+        nonlocal archive_thread
+        if archive_thread is not None and archive_thread.is_alive():
+            return
+        archive_thread = threading.Thread(
+            target=archive_finished_days,
+            args=(feeds_cfg, project_root, logger, stop_event),
+            name="daily-archive",
+            daemon=True,
         )
-    except Exception as exc:
-        logger.error("FAILURE unexpected startup static GTFS error: %s", exc)
-        stats.record_failure()
-    last_static_mono = time.monotonic()
-    last_heartbeat_mono = time.monotonic()
-    last_disk_warn_mono: float | None = None
+        archive_thread.start()
 
-    next_poll_mono = time.monotonic()
-    poll_count = 0
+    try:
+        logger.info(
+            "Starting MARTA GTFS-RT logger (project_root=%s, poll_interval=%.0fs, low_disk_warning_gb=%.1f, feeds=%s)",
+            project_root,
+            poll_interval,
+            low_disk_gb,
+            ",".join(feeds_cfg.keys()),
+        )
 
-    with ThreadPoolExecutor(max_workers=max(1, len(feeds_cfg))) as executor:
-        while not stop_event.is_set():
-            now_mono = time.monotonic()
+        # Initial static GTFS fetch at startup
+        try:
+            download_static_gtfs(
+                static_cfg=static_cfg,
+                project_root=project_root,
+                timeout_sec=timeout_sec,
+                backoffs=backoffs,
+                stats=stats,
+                logger=logger,
+                stop_event=stop_event,
+            )
+        except Exception as exc:
+            logger.error("FAILURE unexpected startup static GTFS error: %s", exc)
+            stats.record_failure()
 
-            # Weekly static GTFS refresh
-            if (now_mono - last_static_mono) >= static_interval:
-                try:
-                    download_static_gtfs(
-                        static_cfg=static_cfg,
-                        project_root=project_root,
-                        timeout_sec=timeout_sec,
-                        backoffs=backoffs,
-                        stats=stats,
-                        logger=logger,
-                        stop_event=stop_event,
+        last_static_mono = time.monotonic()
+        last_heartbeat_mono = time.monotonic()
+        last_archive_date = datetime.now(timezone.utc).date()
+        last_archive_mono = time.monotonic()
+        last_disk_warn_mono: float | None = None
+
+        # Run initial archival pass in background so polling starts immediately with zero gap
+        _maybe_start_archive_thread()
+
+        next_poll_mono = time.monotonic()
+        poll_count = 0
+
+        with ThreadPoolExecutor(max_workers=max(1, len(feeds_cfg))) as executor:
+            while not stop_event.is_set():
+                now_mono = time.monotonic()
+                today_utc = datetime.now(timezone.utc).date()
+
+                # Daily archive of finished UTC day folders (non-blocking background thread)
+                if today_utc != last_archive_date or (now_mono - last_archive_mono) >= archive_interval:
+                    _maybe_start_archive_thread()
+                    last_archive_date = today_utc
+                    last_archive_mono = now_mono
+
+                # Weekly static GTFS refresh
+                if (now_mono - last_static_mono) >= static_interval:
+                    try:
+                        download_static_gtfs(
+                            static_cfg=static_cfg,
+                            project_root=project_root,
+                            timeout_sec=timeout_sec,
+                            backoffs=backoffs,
+                            stats=stats,
+                            logger=logger,
+                            stop_event=stop_event,
+                        )
+                    except Exception as exc:
+                        logger.error("FAILURE unexpected static GTFS refresh error: %s", exc)
+                        stats.record_failure()
+                    last_static_mono = time.monotonic()
+
+                # Poll all configured GTFS-RT feeds concurrently so one retry does not block the other
+                futures = [
+                    executor.submit(
+                        poll_realtime_feed,
+                        feed_name,
+                        feed_cfg,
+                        project_root,
+                        timeout_sec,
+                        backoffs,
+                        stale_threshold,
+                        feed_states[feed_name],
+                        stats,
+                        logger,
+                        stop_event,
                     )
-                except Exception as exc:
-                    logger.error("FAILURE unexpected static GTFS refresh error: %s", exc)
-                    stats.record_failure()
-                last_static_mono = time.monotonic()
+                    for feed_name, feed_cfg in feeds_cfg.items()
+                ]
+                for fut in futures:
+                    try:
+                        fut.result()
+                    except Exception as exc:
+                        logger.error("FAILURE unexpected worker error: %s", exc)
+                        stats.record_failure()
 
-            # Poll all configured GTFS-RT feeds concurrently so one retry does not block the other
-            futures = [
-                executor.submit(
-                    poll_realtime_feed,
-                    feed_name,
-                    feed_cfg,
-                    project_root,
-                    timeout_sec,
-                    backoffs,
-                    stale_threshold,
-                    feed_states[feed_name],
-                    stats,
-                    logger,
-                    stop_event,
-                )
-                for feed_name, feed_cfg in feeds_cfg.items()
-            ]
-            for fut in futures:
+                poll_count += 1
+
+                # Check free disk space
+                free_gb: float | None = None
                 try:
-                    fut.result()
+                    free_gb = get_free_disk_gb(project_root)
                 except Exception as exc:
-                    logger.error("FAILURE unexpected worker error: %s", exc)
-                    stats.record_failure()
+                    logger.warning("Failed to check free disk space: %s", exc)
 
-            poll_count += 1
+                now_mono = time.monotonic()
+                if free_gb is not None and free_gb < low_disk_gb:
+                    if last_disk_warn_mono is None or (now_mono - last_disk_warn_mono) >= 300:
+                        logger.warning(
+                            "LOW DISK SPACE: %.2f GB free (below %.2f GB threshold)",
+                            free_gb,
+                            low_disk_gb,
+                        )
+                        last_disk_warn_mono = now_mono
 
-            # Check free disk space
-            free_gb: float | None = None
-            try:
-                free_gb = get_free_disk_gb(project_root)
-            except Exception as exc:
-                logger.warning("Failed to check free disk space: %s", exc)
-
-            now_mono = time.monotonic()
-            if free_gb is not None and free_gb < low_disk_gb:
-                if last_disk_warn_mono is None or (now_mono - last_disk_warn_mono) >= 300:
-                    logger.warning(
-                        "LOW DISK SPACE: %.2f GB free (below %.2f GB threshold)",
-                        free_gb,
-                        low_disk_gb,
+                # Hourly heartbeat
+                if (now_mono - last_heartbeat_mono) >= heartbeat_interval:
+                    snaps, fails = stats.snapshot_and_reset()
+                    total_snaps = sum(snaps.values())
+                    breakdown = ", ".join(f"{k}={v}" for k, v in sorted(snaps.items()))
+                    free_str = f"{free_gb:.2f}" if free_gb is not None else "unknown"
+                    logger.info(
+                        "HEARTBEAT | snapshots_last_hour=%d (%s) | failures_last_hour=%d | free_disk_gb=%s",
+                        total_snaps,
+                        breakdown or "none",
+                        fails,
+                        free_str,
                     )
-                    last_disk_warn_mono = now_mono
+                    last_heartbeat_mono = now_mono
 
-            # Hourly heartbeat
-            if (now_mono - last_heartbeat_mono) >= heartbeat_interval:
-                snaps, fails = stats.snapshot_and_reset()
-                total_snaps = sum(snaps.values())
-                breakdown = ", ".join(f"{k}={v}" for k, v in sorted(snaps.items()))
-                free_str = f"{free_gb:.2f}" if free_gb is not None else "unknown"
-                logger.info(
-                    "HEARTBEAT | snapshots_last_hour=%d (%s) | failures_last_hour=%d | free_disk_gb=%s",
-                    total_snaps,
-                    breakdown or "none",
-                    fails,
-                    free_str,
-                )
-                last_heartbeat_mono = now_mono
+                if max_polls is not None and poll_count >= max_polls:
+                    logger.info("Reached max_polls=%d; exiting.", max_polls)
+                    break
 
-            if max_polls is not None and poll_count >= max_polls:
-                logger.info("Reached max_polls=%d; exiting.", max_polls)
-                break
-
-            # Advance schedule from the start of each poll so intervals do not drift
-            next_poll_mono += poll_interval
-            now_mono = time.monotonic()
-            while next_poll_mono <= now_mono:
+                # Advance schedule from the start of each poll so intervals do not drift
                 next_poll_mono += poll_interval
-            sleep_sec = next_poll_mono - now_mono
-            if stop_event.wait(sleep_sec):
-                break
+                now_mono = time.monotonic()
+                while next_poll_mono <= now_mono:
+                    next_poll_mono += poll_interval
+                sleep_sec = next_poll_mono - now_mono
+                if stop_event.wait(sleep_sec):
+                    break
 
-    logger.info("MARTA GTFS-RT logger stopped cleanly.")
-    for handler in list(logger.handlers):
-        handler.flush()
-        handler.close()
-    logger.handlers.clear()
-    return 0
+        if archive_thread is not None and archive_thread.is_alive():
+            archive_thread.join(timeout=5.0)
+
+        logger.info("MARTA GTFS-RT logger stopped cleanly.")
+        return 0
+    finally:
+        for handler in list(logger.handlers):
+            handler.flush()
+            handler.close()
+        logger.handlers.clear()
+        lock.release()
 
 
 def parse_args() -> argparse.Namespace:
@@ -570,9 +868,14 @@ def parse_args() -> argparse.Namespace:
         default=None,
         help="Optional maximum number of poll cycles before exiting (for testing)",
     )
+    parser.add_argument(
+        "--archive-now",
+        action="store_true",
+        help="Archive any finished UTC day folders once and exit",
+    )
     return parser.parse_args()
 
 
 if __name__ == "__main__":
     args = parse_args()
-    sys.exit(run_logger(args.config, max_polls=args.max_polls))
+    sys.exit(run_logger(args.config, max_polls=args.max_polls, archive_now=args.archive_now))
